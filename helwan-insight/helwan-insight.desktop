@@ -1,9 +1,13 @@
 [Desktop Entry]
 Name=Helwan Insight
-Comment=A comprehensive data analysis tool for students.
-Exec=hel-insight
+Name[ar]=هلوان إنسايت — تحليل البيانات
+Comment=Data analysis for students: clean data, draw charts and run statistical tests
+Comment[ar]=تحليل البيانات للطلاب: نظّف بياناتك وارسم المخططات وأجرِ الاختبارات الإحصائية
+Exec=hel-insight %F
 Icon=helwan-insight
 Terminal=false
 Type=Application
 Categories=Science;Education;Utility;
+MimeType=text/csv;text/tab-separated-values;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.ms-excel;application/json;
+Keywords=Data;Statistics;CSV;Excel;Charts;Analysis;بيانات;إحصاء;تحليل;
 StartupNotify=true

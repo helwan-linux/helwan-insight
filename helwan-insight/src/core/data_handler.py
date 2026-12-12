@@ -1,412 +1,669 @@
-import pandas as pd
-import numpy as np
-import scipy.stats as stats
+"""
+Helwan Insight data engine (no Qt).
+
+* robust loading (encoding / delimiter detection, Excel sheets, JSON) with light type inference
+* every change is an *operation* (a dict) -> applied by `apply()`, recorded in history, undo/redo-able,
+  and convertible to a reproducible pandas script (`to_python_script`)
+* written for pandas 2.x and 3.x (no chained inplace calls)
+"""
+import csv
+import inspect
 import io
+import json
+import os
+import re
+
+import numpy as np
+import pandas as pd
+
+
+class DataError(Exception):
+    """Error carrying an i18n key (translated by the UI) and format arguments."""
+
+    def __init__(self, key, **args):
+        super().__init__(key)
+        self.key, self.args_ = key, args
+
+
+# ----------------------------------------------------------------------------
+# helpers shared by the engine AND embedded verbatim in exported scripts
+# ----------------------------------------------------------------------------
+def _bounds(s, rule="iqr", k=1.5):
+    s = pd.to_numeric(s, errors="coerce")
+    if rule == "zscore":
+        mu, sd = s.mean(), s.std()
+        return mu - k * sd, mu + k * sd
+    q1, q3 = s.quantile(0.25), s.quantile(0.75)
+    iqr = q3 - q1
+    return q1 - k * iqr, q3 + k * iqr
+
+
+def _to_bool(v):
+    if pd.isna(v):
+        return pd.NA
+    t = str(v).strip().lower()
+    if t in ("true", "yes", "y", "t", "1", "1.0", "نعم"):
+        return True
+    if t in ("false", "no", "n", "f", "0", "0.0", "لا"):
+        return False
+    return pd.NA
+
+
+def _mask(df, col, op, val):
+    s = df[col]
+    if op in ("isnull", "notnull"):
+        m = s.isna()
+        return m if op == "isnull" else ~m
+    if op in ("contains", "startswith", "endswith"):
+        t = s.astype("string").str
+        return getattr(t, op)(str(val), na=False) if op != "contains" else t.contains(str(val), case=False, regex=False, na=False)
+    if op == "in":
+        items = [x.strip() for x in str(val).split(",")]
+        return s.astype("string").isin(items).fillna(False)
+    if pd.api.types.is_numeric_dtype(s):
+        val = float(val)
+    elif pd.api.types.is_datetime64_any_dtype(s):
+        val = pd.to_datetime(val)
+    else:
+        val = str(val)
+        s = s.astype("string")
+    ops = {"==": s == val, "!=": s != val, ">": s > val, ">=": s >= val, "<": s < val, "<=": s <= val}
+    return ops[op].fillna(False)
+
+
+def is_texty(s):
+    return pd.api.types.is_string_dtype(s) or pd.api.types.is_object_dtype(s)
+
+
+def is_num(s):
+    return pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s)
+
+
+_NUMERIC_STRATEGIES = {"mean", "median", "interpolate"}
+_ENCODINGS = ("utf-8-sig", "utf-8", "cp1256", "cp1252", "latin-1")
+_DATE_RE = re.compile(r"^\s*(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})([ T]\d{1,2}:\d{2}(:\d{2})?)?\s*$")
+
 
 class DataHandler:
-    def __init__(self, file_path: str = None):
+    MAX_HISTORY = 25
+
+    def __init__(self, file_path=None):
         self.file_path = file_path
         self.df = None
+        self.load_info = {}
+        self.original = None
+        self._undo, self._redo = [], []
+        self.log = []  # applied operations (for history list / script export)
 
-    def load_data(self) -> pd.DataFrame:
-        if not self.file_path:
-            raise ValueError("File path not provided to load data.")
+    @classmethod
+    def from_frame(cls, df, name="sample"):
+        h = cls()
+        h.df = df.reset_index(drop=True)
+        h.original = h.df.copy()
+        h.load_info = {"file": name, "encoding": "", "delimiter": "", "sheet": "", "converted": [],
+                       "rows": int(h.df.shape[0]), "cols": int(h.df.shape[1])}
+        return h
 
-        if self.file_path.endswith('.csv'):
+    # ------------------------------------------------------------------ loading
+    @staticmethod
+    def list_sheets(path):
+        if path.lower().endswith((".xlsx", ".xlsm", ".xls")):
             try:
-                self.df = pd.read_csv(self.file_path)
+                return pd.ExcelFile(path).sheet_names
+            except ImportError:
+                raise DataError("err_excel_engine")
             except Exception as e:
-                raise ValueError(f"Failed to load CSV file: {e}")
-        elif self.file_path.endswith(('.xlsx', '.xls')):
-            try:
-                self.df = pd.read_excel(self.file_path)
-            except Exception as e:
-                raise ValueError(f"Failed to load Excel file: {e}")
-        else:
-            raise ValueError("Unsupported file type. Please load a .csv, .xlsx, or .xls file.")
-        
-        if self.df is None or self.df.empty:
-            raise ValueError("The loaded file is empty or contains no valid data.")
-        
+                raise DataError("err_read", error=str(e))
+        return []
+
+    def load_data(self, sheet=None, infer=True):
+        path = self.file_path
+        if not path:
+            raise DataError("err_no_path")
+        if not os.path.exists(path):
+            raise DataError("err_not_found", path=path)
+        ext = os.path.splitext(path)[1].lower()
+        info = {"file": os.path.basename(path), "encoding": "", "delimiter": "", "sheet": sheet or "", "converted": []}
+        try:
+            if ext in (".csv", ".tsv", ".txt"):
+                df = self._read_text(path, info)
+            elif ext in (".xlsx", ".xlsm", ".xls"):
+                df = pd.read_excel(path, sheet_name=sheet or 0)
+            elif ext == ".json":
+                df = self._read_json(path)
+            else:
+                raise DataError("err_unsupported", ext=ext or "?")
+        except DataError:
+            raise
+        except ImportError:
+            raise DataError("err_excel_engine")
+        except pd.errors.EmptyDataError:
+            raise DataError("err_empty")
+        except Exception as e:
+            raise DataError("err_read", error=str(e))
+        if df is None or df.shape[0] == 0 or df.shape[1] == 0:
+            raise DataError("err_empty")
+        df.columns = self._clean_headers(df.columns)
+        if infer:
+            df = self._infer_types(df, info)
+        self.df = df.reset_index(drop=True)
+        self.original = self.df.copy()
+        self._undo, self._redo, self.log = [], [], []
+        info.update(rows=int(self.df.shape[0]), cols=int(self.df.shape[1]))
+        self.load_info = info
         return self.df
 
-    def get_dataframe(self) -> pd.DataFrame:
+    def _read_text(self, path, info):
+        last = None
+        with open(path, "rb") as f:
+            raw = f.read(200_000)
+        if not raw.strip():
+            raise DataError("err_empty")
+        for enc in _ENCODINGS:
+            try:
+                sample = raw.decode(enc, errors="strict")
+            except UnicodeDecodeError:
+                continue
+            delim = ","
+            try:
+                delim = csv.Sniffer().sniff(sample[:20000], delimiters=",;\t|").delimiter
+            except csv.Error:
+                if path.lower().endswith(".tsv"):
+                    delim = "\t"
+            try:
+                df = pd.read_csv(path, encoding=enc, sep=delim, engine="python" if len(delim) > 1 else "c",
+                                 on_bad_lines="skip", skipinitialspace=True)
+                info["encoding"], info["delimiter"] = enc, delim
+                return df
+            except pd.errors.EmptyDataError:
+                raise DataError("err_empty")
+            except Exception as e:  # try next encoding
+                last = e
+        raise DataError("err_read", error=str(last))
+
+    @staticmethod
+    def _read_json(path):
+        try:
+            return pd.read_json(path)
+        except ValueError:
+            return pd.read_json(path, lines=True)
+
+    @staticmethod
+    def _clean_headers(cols):
+        out, seen = [], {}
+        for i, c in enumerate(cols):
+            name = str(c).strip() or f"column_{i + 1}"
+            if name in seen:
+                seen[name] += 1
+                name = f"{name}_{seen[name]}"
+            else:
+                seen[name] = 0
+            out.append(name)
+        return out
+
+    def _infer_types(self, df, info):
+        for col in df.columns:
+            s = df[col]
+            if not is_texty(s):
+                continue
+            nn = s.dropna().astype(str).str.strip()
+            nn = nn[nn != ""]
+            if nn.empty:
+                continue
+            cleaned = nn.str.replace(",", "", regex=False).str.replace("%", "", regex=False)
+            num = pd.to_numeric(cleaned, errors="coerce")
+            if num.notna().mean() >= 0.95:
+                full = pd.to_numeric(s.astype("string").str.strip().str.replace(",", "", regex=False)
+                                     .str.replace("%", "", regex=False), errors="coerce")
+                df[col] = full
+                info["converted"].append((col, "numeric"))
+                continue
+            if nn.str.match(_DATE_RE).mean() >= 0.95:
+                parsed = pd.to_datetime(s, errors="coerce")
+                if parsed.notna().sum() >= 0.9 * len(nn):
+                    df[col] = parsed
+                    info["converted"].append((col, "datetime"))
+        return df
+
+    # ------------------------------------------------------------------ accessors
+    def _need(self):
         if self.df is None:
-            raise ValueError("No data has been loaded yet. Please call load_data() first.")
+            raise DataError("err_no_data")
         return self.df
 
-    def get_column_names(self) -> list:
-        if self.df is None:
-            raise ValueError("No data has been loaded yet.")
-        return self.df.columns.tolist()
+    def get_dataframe(self):
+        return self._need()
 
-    def get_numerical_columns(self) -> list:
-        if self.df is None:
-            raise ValueError("No data has been loaded yet.")
-        numerical_cols = self.df.select_dtypes(include=np.number).columns.tolist()
-        return numerical_cols
+    def get_column_names(self):
+        return self._need().columns.tolist()
 
-    def get_categorical_columns(self) -> list:
-        if self.df is None:
-            raise ValueError("No data has been loaded yet.")
-        categorical_cols = self.df.select_dtypes(exclude=np.number).columns.tolist()
-        return categorical_cols
+    def get_numerical_columns(self):
+        d = self._need()
+        return [c for c in d.columns if is_num(d[c])]
 
-    def detect_column_type(self, column_data: pd.Series) -> str:
-        if pd.api.types.is_numeric_dtype(column_data):
-            # Heuristic for categorical vs numerical for integers/numbers
-            # If unique values are less than 10% of total length and also less than or equal to 50 unique values,
-            # it might be treated as categorical, otherwise numerical.
-            if column_data.nunique() < len(column_data) * 0.1 and column_data.nunique() <= 50:
-                return "Categorical"
-            return "Numerical"
-        
-        if pd.api.types.is_datetime64_any_dtype(column_data):
-            return "Date"
-        
-        if pd.api.types.is_object_dtype(column_data) or pd.api.types.is_string_dtype(column_data):
-            return "Categorical"
+    def get_categorical_columns(self):
+        d = self._need()
+        return [c for c in d.columns if not is_num(d[c]) and not pd.api.types.is_datetime64_any_dtype(d[c])]
 
-        return "Categorical" # Default for anything else
+    def get_datetime_columns(self):
+        d = self._need()
+        return [c for c in d.columns if pd.api.types.is_datetime64_any_dtype(d[c])]
 
-    def get_dataframe_head(self, n: int = 5) -> pd.DataFrame:
-        if self.df is None:
-            raise ValueError("No data has been loaded yet.")
-        return self.df.head(n)
+    def get_text_columns(self):
+        d = self._need()
+        return [c for c in d.columns if is_texty(d[c])]
 
-    def get_dataframe_info(self):
-        if self.df is None:
-            raise ValueError("No data has been loaded yet.")
-        buffer = io.StringIO()
-        self.df.info(buf=buffer)
-        return buffer.getvalue()
+    # ------------------------------------------------------------------ history
+    @property
+    def can_undo(self):
+        return bool(self._undo)
 
+    @property
+    def can_redo(self):
+        return bool(self._redo)
 
-    def get_dataframe_describe(self) -> pd.DataFrame:
-        if self.df is None:
-            raise ValueError("No data has been loaded yet.")
-        return self.df.describe()
+    def undo(self):
+        if not self._undo:
+            return None
+        df, log = self._undo.pop()
+        self._redo.append((self.df, list(self.log)))
+        self.df, self.log = df, log
+        return self.df
 
-    def handle_missing_values(self, strategy: str, column: str = None, fill_value=None):
-        if self.df is None:
-            raise ValueError("No data loaded to handle missing values.")
+    def redo(self):
+        if not self._redo:
+            return None
+        df, log = self._redo.pop()
+        self._undo.append((self.df, list(self.log)))
+        self.df, self.log = df, log
+        return self.df
 
-        if strategy == 'drop_rows':
-            if column:
-                original_rows = self.df.shape[0]
-                self.df.dropna(subset=[column], inplace=True)
-                return original_rows - self.df.shape[0]
-            else:
-                original_rows = self.df.shape[0]
-                self.df.dropna(inplace=True)
-                return original_rows - self.df.shape[0]
+    def reset_all(self):
+        self._need()
+        self._undo.append((self.df, list(self.log)))
+        self.df, self.log, self._redo = self.original.copy(), [], []
 
-        elif strategy.startswith('fill_'):
-            if not column:
-                raise ValueError("Column must be specified for fill strategies.")
-            
-            if column not in self.df.columns:
-                raise ValueError(f"Column '{column}' not found.")
+    # ------------------------------------------------------------------ operations
+    def apply(self, op):
+        """Apply one operation dict. Returns a result dict; raises DataError."""
+        df = self._need()
+        name = op.get("op")
+        fn = getattr(self, "_op_" + str(name), None)
+        if not fn:
+            raise DataError("err_unknown_op", op=str(name))
+        before = df
+        work = df.copy()
+        new_df, result = fn(work, op)
+        result = dict(result or {})
+        result["rows_before"], result["cols_before"] = before.shape
+        result["rows_after"], result["cols_after"] = new_df.shape
+        self._undo.append((before, list(self.log)))
+        self._undo = self._undo[-self.MAX_HISTORY:]
+        self._redo = []
+        self.df = new_df.reset_index(drop=True) if name in ("drop_missing", "drop_duplicates", "outliers", "filter", "sort") else new_df
+        self.log.append(dict(op))
+        return result
 
-            col_data = self.df[column]
-            initial_missing = col_data.isnull().sum()
-
-            if initial_missing == 0:
-                return 0
-
-            if strategy == 'fill_mean':
-                if pd.api.types.is_numeric_dtype(col_data):
-                    self.df[column].fillna(col_data.mean(), inplace=True)
-                else:
-                    raise ValueError(f"Column '{column}' is not numeric for 'fill_mean' strategy.")
-            elif strategy == 'fill_median':
-                if pd.api.types.is_numeric_dtype(col_data):
-                    self.df[column].fillna(col_data.median(), inplace=True)
-                else:
-                    raise ValueError(f"Column '{column}' is not numeric for 'fill_median' strategy.")
-            elif strategy == 'fill_mode':
-                self.df[column].fillna(col_data.mode()[0], inplace=True)
-            elif strategy == 'fill_value':
-                if fill_value is None:
-                    raise ValueError("Fill value must be provided for 'fill_value' strategy.")
-                try:
-                    # Attempt to convert fill_value to the column's dtype
-                    if pd.api.types.is_numeric_dtype(col_data):
-                        fill_value = pd.to_numeric(fill_value)
-                    elif pd.api.types.is_datetime64_any_dtype(col_data):
-                        fill_value = pd.to_datetime(fill_value)
-                except ValueError:
-                    pass # If conversion fails, use original fill_value
-
-                self.df[column].fillna(fill_value, inplace=True)
-            
-            return initial_missing
-
-        else:
-            raise ValueError(f"Unsupported missing value strategy: {strategy}")
-
-    def get_missing_values_summary(self) -> pd.DataFrame:
-        if self.df is None:
-            return pd.DataFrame(columns=['Column', 'Missing Count', 'Percentage'])
-        
-        missing_data = self.df.isnull().sum()
-        missing_data = missing_data[missing_data > 0]
-        
-        if missing_data.empty:
-            return pd.DataFrame(columns=['Column', 'Missing Count', 'Percentage'])
-        
-        missing_df = pd.DataFrame({
-            'Column': missing_data.index,
-            'Missing Count': missing_data.values,
-            'Percentage': (missing_data.values / len(self.df)) * 100
-        })
-        return missing_df.reset_index(drop=True)
-
-    def drop_duplicates(self) -> int:
-        if self.df is None:
-            raise ValueError("No data loaded to remove duplicates.")
-        
-        original_rows = self.df.shape[0]
-        self.df.drop_duplicates(inplace=True)
-        return original_rows - self.df.shape[0]
-
-    def change_column_type(self, column: str, new_type: str):
-        if self.df is None:
-            raise ValueError("No data loaded to change column type.")
-        if column not in self.df.columns:
-            raise ValueError(f"Column '{column}' not found.")
-
+    def apply_batch(self, ops):
+        """Apply several operations as ONE undo step. Returns the list of results."""
+        self._need()
+        snapshot = (self.df, list(self.log))
+        depth = len(self._undo)
+        results = []
         try:
-            if new_type == 'int':
-                # Convert to numeric first, then to int. Coerce errors to NaN.
-                self.df[column] = pd.to_numeric(self.df[column], errors='coerce')
-                # Check for any remaining NaNs after numeric conversion
-                if self.df[column].isnull().any():
-                     raise ValueError("Cannot convert column to integer: contains non-numeric or missing values. Please handle them first.")
-                self.df[column] = self.df[column].astype(int)
-            elif new_type == 'float':
-                self.df[column] = pd.to_numeric(self.df[column], errors='coerce')
-            elif new_type == 'str':
-                self.df[column] = self.df[column].astype(str)
-            elif new_type == 'datetime':
-                self.df[column] = pd.to_datetime(self.df[column], errors='coerce')
-                # Check for NaT (Not a Time) values introduced by errors
-                if self.df[column].isnull().any():
-                    num_errors = self.df[column].isnull().sum()
-                    raise ValueError(f"Cannot convert column to datetime: {num_errors} values could not be parsed as dates. Please check data format.")
+            for op in ops:
+                results.append(self.apply(op))
+        except DataError:
+            self.df, self.log = snapshot
+            self._undo = self._undo[:depth]
+            raise
+        self._undo = self._undo[:depth] + [snapshot]
+        self._undo = self._undo[-self.MAX_HISTORY:]
+        return results
+
+    def _cols(self, df, cols):
+        cols = list(cols or [])
+        for c in cols:
+            if c not in df.columns:
+                raise DataError("err_col_missing", column=c)
+        return cols
+
+    def _op_fill_missing(self, df, op):
+        cols = self._cols(df, op.get("columns"))
+        strat, value = op.get("strategy"), op.get("value")
+        if not cols:
+            raise DataError("err_no_columns")
+        if strat not in ("mean", "median", "mode", "zero", "ffill", "bfill", "interpolate", "value"):
+            raise DataError("err_unknown_op", op=str(strat))
+        if strat == "value" and (value is None or str(value) == ""):
+            raise DataError("err_no_fill_value")
+        filled, skipped = 0, []
+        for c in cols:
+            s = df[c]
+            n = int(s.isna().sum())
+            if n == 0:
+                continue
+            if strat in _NUMERIC_STRATEGIES and not is_num(s):
+                skipped.append(c)
+                continue
+            if strat == "mean":
+                df[c] = s.fillna(s.mean())
+            elif strat == "median":
+                df[c] = s.fillna(s.median())
+            elif strat == "mode":
+                m = s.mode(dropna=True)
+                if m.empty:
+                    skipped.append(c)
+                    continue
+                df[c] = s.fillna(m.iloc[0])
+            elif strat == "zero":
+                df[c] = s.fillna(0) if is_num(s) else s.fillna("0")
+            elif strat == "ffill":
+                df[c] = s.ffill()
+            elif strat == "bfill":
+                df[c] = s.bfill()
+            elif strat == "interpolate":
+                df[c] = s.interpolate(limit_direction="both")
+            elif strat == "value":
+                if value is None or str(value) == "":
+                    raise DataError("err_no_fill_value")
+                v = value
+                if is_num(s):
+                    try:
+                        v = float(value)
+                        v = int(v) if float(v).is_integer() and pd.api.types.is_integer_dtype(s) else v
+                    except ValueError:
+                        raise DataError("err_fill_not_number", column=c)
+                elif pd.api.types.is_datetime64_any_dtype(s):
+                    try:
+                        v = pd.to_datetime(value)
+                    except Exception:
+                        raise DataError("err_fill_not_date", column=c)
+                df[c] = s.fillna(v)
             else:
-                raise ValueError(f"Unsupported new type: {new_type}")
-        except Exception as e:
-            raise ValueError(f"Error converting column '{column}' to '{new_type}': {e}")
-            
-    def rename_column(self, old_column_name: str, new_column_name: str):
-        if self.df is None:
-            raise ValueError("No data loaded to rename columns.")
-        if old_column_name not in self.df.columns:
-            raise ValueError(f"Column '{old_column_name}' not found.")
-        # Prevent renaming to an existing column unless it's the same column (case-sensitive check)
-        if new_column_name in self.df.columns and new_column_name != old_column_name:
-            raise ValueError(f"New column name '{new_column_name}' already exists.")
-        
+                raise DataError("err_unknown_op", op=str(strat))
+            filled += n - int(df[c].isna().sum())
+        return df, {"affected": filled, "skipped": skipped}
+
+    def _op_drop_missing(self, df, op):
+        cols = self._cols(df, op.get("columns")) or None
+        n = len(df)
+        df = df.dropna(subset=cols, how=op.get("how", "any"))
+        return df, {"affected": n - len(df)}
+
+    def _op_drop_missing_cols(self, df, op):
+        thr = float(op.get("threshold", 50))
+        pct = df.isna().mean() * 100
+        drop = pct[pct >= thr].index.tolist()
+        return df.drop(columns=drop), {"affected": len(drop), "columns": drop}
+
+    def _op_drop_duplicates(self, df, op):
+        subset = self._cols(df, op.get("subset")) or None
+        n = len(df)
+        df = df.drop_duplicates(subset=subset, keep=op.get("keep", "first"))
+        return df, {"affected": n - len(df)}
+
+    def _op_change_type(self, df, op):
+        c, to = self._cols(df, [op.get("column")])[0], op.get("to")
+        s, before_na = df[c], int(df[c].isna().sum())
+        if to == "int":
+            new = pd.to_numeric(s, errors="coerce").round().astype("Int64")
+        elif to == "float":
+            new = pd.to_numeric(s, errors="coerce").astype("float64")
+        elif to == "str":
+            new = s.astype("string")
+        elif to == "datetime":
+            new = pd.to_datetime(s, errors="coerce")
+        elif to == "category":
+            new = s.astype("category")
+        elif to == "bool":
+            new = s.map(_to_bool).astype("boolean")
+        else:
+            raise DataError("err_unknown_type", type=str(to))
+        lost = int(new.isna().sum()) - before_na
+        if lost > 0 and not op.get("coerce", True):
+            raise DataError("err_convert_loss", column=c, count=lost)
+        df[c] = new
+        return df, {"affected": int(len(df)), "coerced": max(lost, 0)}
+
+    def _op_rename(self, df, op):
+        old, new = op.get("old"), (op.get("new") or "").strip()
+        self._cols(df, [old])
+        if not new:
+            raise DataError("err_empty_name")
+        if new in df.columns and new != old:
+            raise DataError("err_name_exists", name=new)
+        return df.rename(columns={old: new}), {"affected": 1}
+
+    def _op_drop_columns(self, df, op):
+        cols = self._cols(df, op.get("columns"))
+        if not cols:
+            raise DataError("err_no_columns")
+        if len(cols) >= df.shape[1]:
+            raise DataError("err_drop_all")
+        return df.drop(columns=cols), {"affected": len(cols)}
+
+    def _op_outliers(self, df, op):
+        c = self._cols(df, [op.get("column")])[0]
+        if not is_num(df[c]):
+            raise DataError("err_not_numeric", column=c)
+        rule, k = op.get("rule", "iqr"), float(op.get("k", 1.5 if op.get("rule", "iqr") == "iqr" else 3))
+        lo, hi = _bounds(df[c], rule, k)
+        m = (df[c] < lo) | (df[c] > hi)
+        n, action = int(m.sum()), op.get("action", "remove")
+        if action == "remove":
+            df = df[~m]
+        elif action == "median":
+            df.loc[m, c] = df[c].median()
+        elif action == "mean":
+            df.loc[m, c] = df[c].mean()
+        elif action == "clip":
+            df[c] = df[c].clip(lo, hi)
+        else:
+            raise DataError("err_unknown_op", op=str(action))
+        return df, {"affected": n, "low": float(lo), "high": float(hi)}
+
+    def _op_scale(self, df, op):
+        cols = self._cols(df, op.get("columns"))
+        if not cols:
+            raise DataError("err_no_columns")
+        method, inplace = op.get("method", "zscore"), bool(op.get("inplace"))
+        for c in cols:
+            if not is_num(df[c]):
+                raise DataError("err_not_numeric", column=c)
+            s = df[c].astype(float)
+            if method == "minmax":
+                rng = s.max() - s.min()
+                new = (s - s.min()) / rng if rng else s * 0
+            elif method == "zscore":
+                sd = s.std()
+                new = (s - s.mean()) / sd if sd else s * 0
+            elif method == "robust":
+                iqr = s.quantile(0.75) - s.quantile(0.25)
+                new = (s - s.median()) / iqr if iqr else s * 0
+            else:
+                raise DataError("err_unknown_op", op=str(method))
+            target = c if inplace else f"{c}_{method}"
+            df[target] = new
+        return df, {"affected": len(cols)}
+
+    def _op_encode(self, df, op):
+        c = self._cols(df, [op.get("column")])[0]
+        if op.get("method", "onehot") == "label":
+            df[c] = df[c].astype("category").cat.codes
+        else:
+            if df[c].nunique(dropna=True) > 60:
+                raise DataError("err_too_many_categories", column=c)
+            df = pd.get_dummies(df, columns=[c], dtype=int)
+        return df, {"affected": 1}
+
+    def _op_filter(self, df, op):
+        conds = op.get("conditions") or []
+        if not conds:
+            raise DataError("err_no_conditions")
+        masks = []
+        for col, o, val in conds:
+            self._cols(df, [col])
+            try:
+                masks.append(_mask(df, col, o, val))
+            except (ValueError, TypeError):
+                raise DataError("err_bad_condition", column=col)
+        m = masks[0]
+        for x in masks[1:]:
+            m = (m & x) if op.get("logic", "and") == "and" else (m | x)
+        n = len(df)
+        df = df[m] if op.get("mode", "keep") == "keep" else df[~m]
+        return df, {"affected": n - len(df)}
+
+    def _op_sort(self, df, op):
+        c = self._cols(df, [op.get("column")])[0]
+        return df.sort_values(c, ascending=bool(op.get("ascending", True)), kind="stable"), {"affected": len(df)}
+
+    def _op_strip_text(self, df, op):
+        cols = self._cols(df, op.get("columns")) or self.get_text_columns()
+        case, changed = op.get("case", "none"), 0
+        for c in cols:
+            if not is_texty(df[c]):
+                continue
+            old = df[c].astype("string")
+            new = old.str.strip().str.replace(r"\s+", " ", regex=True)
+            if case in ("lower", "upper", "title"):
+                new = getattr(new.str, case)()
+            changed += int((old.fillna("") != new.fillna("")).sum())
+            df[c] = new
+        return df, {"affected": changed}
+
+    def _op_add_column(self, df, op):
+        name, expr = (op.get("name") or "").strip(), (op.get("expr") or "").strip()
+        if not name:
+            raise DataError("err_empty_name")
+        if name in df.columns:
+            raise DataError("err_name_exists", name=name)
+        if not expr or "__" in expr or "import" in expr:
+            raise DataError("err_bad_expression")
         try:
-            self.df.rename(columns={old_column_name: new_column_name}, inplace=True)
+            df[name] = df.eval(expr, engine="python")
         except Exception as e:
-            raise ValueError(f"Error renaming column '{old_column_name}' to '{new_column_name}': {e}")
+            raise DataError("err_expression", error=str(e))
+        return df, {"affected": len(df)}
 
-    def get_basic_statistics(self, columns: list = None) -> pd.DataFrame:
-        if self.df is None:
-            raise ValueError("No data loaded to generate statistics.")
-        
-        if not columns:
-            target_df = self.df.select_dtypes(include=np.number)
-        else:
-            for col in columns:
-                if col not in self.df.columns:
-                    raise ValueError(f"Column '{col}' not found in the DataFrame.")
-                if not pd.api.types.is_numeric_dtype(self.df[col]):
-                    raise ValueError(f"Column '{col}' is not numerical. Please select numerical columns for basic statistics.")
-            target_df = self.df[columns]
-        
-        if target_df.empty:
-            raise ValueError("No numerical columns available for statistical analysis.")
-            
-        return target_df.describe()
+    # ------------------------------------------------------------------ convenience wrappers (kept for API compatibility)
+    def drop_duplicates(self):
+        return self.apply({"op": "drop_duplicates"})["affected"]
 
-    def perform_t_test(self, column1: str, column2: str) -> dict:
-        if self.df is None:
-            raise ValueError("No data loaded to perform t-test.")
-        
-        if not all(col in self.df.columns for col in [column1, column2]):
-            raise ValueError(f"One or both columns ('{column1}', '{column2}') not found.")
-        
-        if not (pd.api.types.is_numeric_dtype(self.df[column1]) and 
-                pd.api.types.is_numeric_dtype(self.df[column2])):
-            raise ValueError("Both columns must be numerical for t-test.")
-        
-        # Drop rows with NaN in either of the two columns for the test
-        clean_df = self.df[[column1, column2]].dropna()
-        if clean_df.empty:
-            raise ValueError("No common non-missing data points for selected columns to perform t-test.")
+    def rename_column(self, old, new):
+        self.apply({"op": "rename", "old": old, "new": new})
 
-        # Perform Independent Samples T-Test (Welch's t-test, which does not assume equal variances)
-        t_statistic, p_value = stats.ttest_ind(clean_df[column1], clean_df[column2], equal_var=False)
-        
-        return {
-            "test_type": "Independent Samples T-Test",
-            "column1": column1,
-            "column2": column2,
-            "t_statistic": t_statistic,
-            "p_value": p_value,
-            "interpretation": {
-                "en": f"The p-value ({p_value:.4f}) is {('less than' if p_value < 0.05 else 'greater than')} 0.05. Therefore, we {'reject' if p_value < 0.05 else 'fail to reject'} the null hypothesis. This suggests {'a significant difference' if p_value < 0.05 else 'no significant difference'} between the means of '{column1}' and '{column2}'.",
-                "ar": f"قيمة P ({p_value:.4f}) {'أقل من' if p_value < 0.05 else 'أكبر من'} 0.05. لذلك، نحن {'نرفض' if p_value < 0.05 else 'نفشل في رفض'} الفرضية الصفرية. هذا يشير إلى {'وجود فرق جوهري' if p_value < 0.05 else 'عدم وجود فرق جوهري'} بين متوسطي '{column1}' و '{column2}'."
-            }
-        }
+    def change_column_type(self, column, new_type):
+        self.apply({"op": "change_type", "column": column, "to": new_type})
 
-    def perform_chi_square_test(self, column1: str, column2: str) -> dict:
-        if self.df is None:
-            raise ValueError("No data loaded to perform Chi-Square test.")
-        
-        if not all(col in self.df.columns for col in [column1, column2]):
-            raise ValueError(f"One or both columns ('{column1}', '{column2}') not found.")
-        
-        # Ensure both columns are categorical
-        if not (self.detect_column_type(self.df[column1]) == "Categorical" and
-                self.detect_column_type(self.df[column2]) == "Categorical"):
-            raise ValueError(f"Both columns ('{column1}', '{column2}') must be categorical for Chi-Square test.")
-            
-        # Create a contingency table (cross-tabulation)
-        contingency_table = pd.crosstab(self.df[column1], self.df[column2])
-        
-        if contingency_table.empty:
-            raise ValueError("Contingency table is empty. Check data for selected columns.")
+    # ------------------------------------------------------------------ saving
+    def save_data(self, path):
+        d = self._need()
+        ext = os.path.splitext(path)[1].lower()
+        try:
+            if ext in (".csv", ""):
+                d.to_csv(path if ext else path + ".csv", index=False, encoding="utf-8-sig")
+            elif ext in (".xlsx", ".xlsm"):
+                d.to_excel(path, index=False)
+            elif ext == ".json":
+                d.to_json(path, orient="records", force_ascii=False, indent=2, date_format="iso")
+            elif ext == ".tsv":
+                d.to_csv(path, index=False, sep="\t", encoding="utf-8-sig")
+            else:
+                raise DataError("err_unsupported", ext=ext)
+        except DataError:
+            raise
+        except Exception as e:
+            raise DataError("err_save", error=str(e))
 
-        # Perform Chi-Square test of independence
-        chi2, p_value, dof, expected = stats.chi2_contingency(contingency_table)
-        
-        return {
-            "test_type": "Chi-Square Test of Independence",
-            "column1": column1,
-            "column2": column2,
-            "chi2_statistic": chi2,
-            "p_value": p_value,
-            "degrees_of_freedom": dof,
-            "contingency_table": contingency_table.to_string(), # Convert to string for display
-            "expected_frequencies": pd.DataFrame(expected, index=contingency_table.index, columns=contingency_table.columns).to_string(), # Convert to string for display
-            "interpretation": {
-                "en": f"The p-value ({p_value:.4f}) is {('less than' if p_value < 0.05 else 'greater than')} 0.05. Therefore, we {'reject' if p_value < 0.05 else 'fail to reject'} the null hypothesis. This suggests {'a significant association' if p_value < 0.05 else 'no significant association'} between '{column1}' and '{column2}'.",
-                "ar": f"قيمة P ({p_value:.4f}) {'أقل من' if p_value < 0.05 else 'أكبر من'} 0.05. لذلك، نحن {'نرفض' if p_value < 0.05 else 'نفشل في رفض'} الفرضية الصفرية. هذا يشير إلى {'وجود علاقة جوهرية' if p_value < 0.05 else 'عدم وجود علاقة جوهرية'} بين '{column1}' و '{column2}'."
-            }
-        }
-    
-    def get_correlation_matrix(self) -> pd.DataFrame:
-        """
-        Calculates the Pearson correlation matrix for all numerical columns.
-        Returns a DataFrame representing the correlation matrix.
-        """
-        if self.df is None:
-            raise ValueError("No data loaded to calculate correlation.")
-        
-        numerical_df = self.df.select_dtypes(include=np.number)
-        
-        if numerical_df.empty:
-            raise ValueError("No numerical columns found to calculate correlation.")
-        
-        # Pearson correlation is the default for .corr()
-        correlation_matrix = numerical_df.corr(method='pearson')
-        return correlation_matrix
+    # ------------------------------------------------------------------ reproducible script
+    def to_python_script(self, source_path=None):
+        helpers = "\n".join(inspect.getsource(f).rstrip() + "\n" for f in (_bounds, _to_bool, _mask))
+        lines = ["#!/usr/bin/env python3", '"""Cleaning steps exported by Helwan Insight."""',
+                 "import pandas as pd", "", helpers,
+                 f"df = pd.read_csv({(source_path or 'your_file.csv')!r})  # adjust the loader to your file type", ""]
+        for op in self.log:
+            lines.append(op_to_code(op))
+        lines += ["", "df.to_csv('cleaned.csv', index=False, encoding='utf-8-sig')", ""]
+        return "\n".join(lines)
 
-    # --- دوال جديدة للتعامل مع القيم المتطرفة (Outliers) ---
-    def detect_outliers_iqr(self, column: str) -> pd.DataFrame:
-        """
-        Detects outliers in a numerical column using the IQR method.
-        Returns a DataFrame containing the detected outliers.
-        """
-        if self.df is None:
-            raise ValueError("No data loaded to detect outliers.")
-        
-        if column not in self.df.columns:
-            raise ValueError(f"Column '{column}' not found.")
-        
-        if not pd.api.types.is_numeric_dtype(self.df[column]):
-            raise ValueError(f"Column '{column}' is not numerical. Outlier detection requires a numerical column.")
-        
-        # Calculate Q1, Q3, and IQR
-        Q1 = self.df[column].quantile(0.25)
-        Q3 = self.df[column].quantile(0.75)
-        IQR = Q3 - Q1
-        
-        # Define outlier bounds
-        lower_bound = Q1 - 1.5 * IQR
-        upper_bound = Q3 + 1.5 * IQR
-        
-        # Filter for outliers
-        outliers = self.df[(self.df[column] < lower_bound) | (self.df[column] > upper_bound)]
-        
-        # Return only the outlier values from the specified column
-        if not outliers.empty:
-            # Create a new DataFrame with just the outlier values and their original index
-            # This is helpful for the user to see which specific values are outliers
-            return outliers[[column]].copy()
-        return pd.DataFrame() # Return an empty DataFrame if no outliers are found
 
-    def handle_outliers(self, column: str, method: str):
-        """
-        Handles outliers in a numerical column using the IQR method.
-        Method can be 'remove' (drops rows), 'median' (replaces with median), or 'mean' (replaces with mean).
-        Returns the number of rows/values affected.
-        """
-        if self.df is None:
-            raise ValueError("No data loaded to handle outliers.")
-        
-        if column not in self.df.columns:
-            raise ValueError(f"Column '{column}' not found.")
-        
-        if not pd.api.types.is_numeric_dtype(self.df[column]):
-            raise ValueError(f"Column '{column}' is not numerical. Outlier handling requires a numerical column.")
-        
-        Q1 = self.df[column].quantile(0.25)
-        Q3 = self.df[column].quantile(0.75)
-        IQR = Q3 - Q1
-        
-        lower_bound = Q1 - 1.5 * IQR
-        upper_bound = Q3 + 1.5 * IQR
-        
-        initial_rows = self.df.shape[0]
-        rows_affected = 0
-
-        # Create a boolean mask for identifying outliers
-        outlier_mask = (self.df[column] < lower_bound) | (self.df[column] > upper_bound)
-
-        if method == 'remove':
-            self.df = self.df[~outlier_mask].copy() # Use .copy() to avoid SettingWithCopyWarning
-            rows_affected = initial_rows - self.df.shape[0]
-        elif method == 'median':
-            median_val = self.df[column].median()
-            rows_affected = outlier_mask.sum()
-            self.df.loc[outlier_mask, column] = median_val
-        elif method == 'mean':
-            mean_val = self.df[column].mean()
-            rows_affected = outlier_mask.sum()
-            self.df.loc[outlier_mask, column] = mean_val
-        else:
-            raise ValueError(f"Unsupported outlier handling method: {method}")
-        
-        return rows_affected # Return the number of affected rows/values
-
-    def save_data(self, output_file_path: str):
-        if self.df is None:
-            raise ValueError("No data loaded to save.")
-        
-        if output_file_path.endswith('.csv'):
-            try:
-                self.df.to_csv(output_file_path, index=False, encoding='utf-8-sig')
-            except Exception as e:
-                raise IOError(f"Failed to save CSV file: {e}")
-        elif output_file_path.endswith(('.xlsx', '.xls')):
-            try:
-                self.df.to_excel(output_file_path, index=False)
-            except Exception as e:
-                raise IOError(f"Failed to save Excel file: {e}")
-        else:
-            raise ValueError("Unsupported file type for saving. Please specify .csv or .xlsx.")
+def op_to_code(op):
+    n = op.get("op")
+    cols = op.get("columns")
+    if n == "fill_missing":
+        out = []
+        for c in cols:
+            s = f"df[{c!r}]"
+            st = op["strategy"]
+            expr = {"mean": f"{s}.fillna({s}.mean())", "median": f"{s}.fillna({s}.median())",
+                    "mode": f"{s}.fillna({s}.mode().iloc[0])", "zero": f"{s}.fillna(0)",
+                    "ffill": f"{s}.ffill()", "bfill": f"{s}.bfill()",
+                    "interpolate": f"{s}.interpolate(limit_direction='both')",
+                    "value": f"{s}.fillna({op.get('value')!r})"}[st]
+            out.append(f"df[{c!r}] = {expr}")
+        return "\n".join(out)
+    if n == "drop_missing":
+        sub = f"subset={cols!r}, " if cols else ""
+        return f"df = df.dropna({sub}how={op.get('how', 'any')!r}).reset_index(drop=True)"
+    if n == "drop_missing_cols":
+        return f"df = df.loc[:, (df.isna().mean() * 100) < {float(op.get('threshold', 50))!r}]"
+    if n == "drop_duplicates":
+        sub = f"subset={op.get('subset')!r}, " if op.get("subset") else ""
+        return f"df = df.drop_duplicates({sub}keep={op.get('keep', 'first')!r}).reset_index(drop=True)"
+    if n == "change_type":
+        c, to = op["column"], op["to"]
+        conv = {"int": f"pd.to_numeric(df[{c!r}], errors='coerce').round().astype('Int64')",
+                "float": f"pd.to_numeric(df[{c!r}], errors='coerce').astype('float64')", "str": f"df[{c!r}].astype('string')",
+                "datetime": f"pd.to_datetime(df[{c!r}], errors='coerce')", "category": f"df[{c!r}].astype('category')",
+                "bool": f"df[{c!r}].map(_to_bool).astype('boolean')"}[to]
+        return f"df[{c!r}] = {conv}"
+    if n == "rename":
+        return f"df = df.rename(columns={{{op['old']!r}: {op['new'].strip()!r}}})"
+    if n == "drop_columns":
+        return f"df = df.drop(columns={cols!r})"
+    if n == "outliers":
+        c, rule = op["column"], op.get("rule", "iqr")
+        k = float(op.get("k", 1.5 if rule == "iqr" else 3))
+        head = f"lo, hi = _bounds(df[{c!r}], {rule!r}, {k!r})\nmask = (df[{c!r}] < lo) | (df[{c!r}] > hi)\n"
+        a = op.get("action", "remove")
+        tail = {"remove": "df = df[~mask].reset_index(drop=True)",
+                "median": f"df.loc[mask, {c!r}] = df[{c!r}].median()",
+                "mean": f"df.loc[mask, {c!r}] = df[{c!r}].mean()",
+                "clip": f"df[{c!r}] = df[{c!r}].clip(lo, hi)"}[a]
+        return head + tail
+    if n == "scale":
+        out = []
+        for c in cols:
+            s, m = f"df[{c!r}].astype(float)", op.get("method", "zscore")
+            expr = {"minmax": f"({s} - {s}.min()) / ({s}.max() - {s}.min())", "zscore": f"({s} - {s}.mean()) / {s}.std()",
+                    "robust": f"({s} - {s}.median()) / ({s}.quantile(0.75) - {s}.quantile(0.25))"}[m]
+            target = c if op.get("inplace") else f"{c}_{m}"
+            out.append(f"df[{target!r}] = {expr}")
+        return "\n".join(out)
+    if n == "encode":
+        c = op["column"]
+        if op.get("method", "onehot") == "label":
+            return f"df[{c!r}] = df[{c!r}].astype('category').cat.codes"
+        return f"df = pd.get_dummies(df, columns=[{c!r}], dtype=int)"
+    if n == "filter":
+        masks = [f"_mask(df, {c!r}, {o!r}, {v!r})" for c, o, v in op["conditions"]]
+        comb = (" & " if op.get("logic", "and") == "and" else " | ").join(masks)
+        sel = "mask" if op.get("mode", "keep") == "keep" else "~mask"
+        return f"mask = {comb}\ndf = df[{sel}].reset_index(drop=True)"
+    if n == "sort":
+        return f"df = df.sort_values({op['column']!r}, ascending={bool(op.get('ascending', True))!r}, kind='stable').reset_index(drop=True)"
+    if n == "strip_text":
+        out = []
+        case = op.get("case", "none")
+        target = repr(cols) if cols else "[c for c in df.columns if pd.api.types.is_string_dtype(df[c]) or pd.api.types.is_object_dtype(df[c])]"
+        out.append(f"for c in {target}:")
+        out.append("    t = df[c].astype('string').str.strip().str.replace(r'\\s+', ' ', regex=True)")
+        if case in ("lower", "upper", "title"):
+            out.append(f"    t = t.str.{case}()")
+        out.append("    df[c] = t")
+        return "\n".join(out)
+    if n == "add_column":
+        return f"df[{op['name'].strip()!r}] = df.eval({op['expr'].strip()!r}, engine='python')"
+    return f"# unsupported operation: {n}"
